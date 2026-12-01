@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gemini Live Voice Chat</title>
+    <style>
+        body {
+            font-family: system-ui, sans-serif;
+            max-width: 720px;
+            margin: 40px auto;
+            padding: 0 16px;
+            color: #222;
+        }
+
+        h1 {
+            font-size: 22px;
+        }
+
+        label {
+            display: block;
+            font-weight: 600;
+            margin: 12px 0 4px;
+        }
+
+        textarea,
+        select {
+            width: 100%;
+            box-sizing: border-box;
+            padding: 8px;
+            font: inherit;
+        }
+
+        textarea {
+            height: 80px;
+        }
+
+        button {
+            margin-top: 16px;
+            padding: 12px 24px;
+            font-size: 16px;
+            border: 0;
+            border-radius: 8px;
+            cursor: pointer;
+            background: #1a73e8;
+            color: #fff;
+        }
+
+        button.live {
+            background: #d93025;
+        }
+
+        #status {
+            margin-left: 12px;
+            color: #666;
+        }
+
+        #log {
+            margin-top: 20px;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+            padding: 12px;
+            height: 320px;
+            overflow-y: auto;
+            background: #fafafa;
+        }
+
+        .line {
+            margin: 6px 0;
+        }
+
+        .user b {
+            color: #1a73e8;
+        }
+
+        .ai b {
+            color: #188038;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>🎙️ Gemini Live Voice Chat</h1>
+
+    <label for="prompt">System prompt</label>
+    <textarea id="prompt">You are a friendly voice assistant. Keep answers short and conversational.</textarea>
+
+    <label for="voice">Voice</label>
+    <select id="voice">
+        <option>Puck</option>
+        <option>Charon</option>
+        <option>Kore</option>
+        <option>Fenrir</option>
+        <option>Aoede</option>
+    </select>
+
+    <button id="btn">Start talking</button><span id="status">idle</span>
+    <div id="log"></div>
+
+    <script>
+        // ─────────────────────────────────────────────────────────────
+        // AudioWorklets (inline, so this stays one file)
+        // ─────────────────────────────────────────────────────────────
+
+        // Mic capture: Float32 @16kHz -> Int16 frames of 20ms (320 samples)
+        const captureWorklet = `
+class Capture extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Int16Array(320); this.i = 0; }
+  process(inputs) {
+    const ch = inputs[0][0];
+    if (!ch) return true;
+    for (let n = 0; n < ch.length; n++) {
+      const s = Math.max(-1, Math.min(1, ch[n]));
+      this.buf[this.i++] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      if (this.i === this.buf.length) {
+        this.port.postMessage(this.buf.buffer, [this.buf.buffer]);
+        this.buf = new Int16Array(320); this.i = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('capture', Capture);`;
+
+        // Playback: queue of Float32 chunks @24kHz, flushable on interruption
+        const playbackWorklet = `
+class Playback extends AudioWorkletProcessor {
+  constructor() {
+    super(); this.q = []; this.cur = null; this.pos = 0;
+    this.port.onmessage = (e) => {
+      if (e.data === 'flush') { this.q = []; this.cur = null; this.pos = 0; }
+      else this.q.push(e.data);
+    };
+  }
+  process(_in, outputs) {
+    const out = outputs[0][0];
+    for (let n = 0; n < out.length; n++) {
+      if (!this.cur || this.pos >= this.cur.length) {
+        this.cur = this.q.shift() || null; this.pos = 0;
+        if (!this.cur) { out.fill(0, n); break; }
+      }
+      out[n] = this.cur[this.pos++];
+    }
+    return true;
+  }
+}
+registerProcessor('playback', Playback);`;
+
+        const workletURL = (code) => URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+
+        // ─────────────────────────────────────────────────────────────
+        // State + UI
+        // ─────────────────────────────────────────────────────────────
+        const btn = document.getElementById('btn');
+        const statusEl = document.getElementById('status');
+        const logEl = document.getElementById('log');
+
+        let ws, micStream, captureCtx, playCtx, captureNode, playNode;
+        let running = false;
+        let lastSpeaker = null, lastLine = null;
+
+        function setStatus(s) { statusEl.textContent = s; }
+
+        function appendText(who, text) {
+            if (who !== lastSpeaker) {
+                lastLine = document.createElement('div');
+                lastLine.className = 'line ' + who;
+                lastLine.innerHTML = `<b>${who === 'user' ? 'You' : 'AI'}:</b> <span></span>`;
+                logEl.appendChild(lastLine);
+                lastSpeaker = who;
+            }
+            lastLine.querySelector('span').textContent += text;
+            logEl.scrollTop = logEl.scrollHeight;
+        }
+
+        // ─────────────────────────────────────────────────────────────
+        // Start / stop
+        // ─────────────────────────────────────────────────────────────
+        async function start() {
+            running = true;
+            btn.textContent = 'Stop'; btn.classList.add('live');
+            setStatus('connecting…');
+
+            // Playback context @24kHz (Gemini's output rate)
+            playCtx = new AudioContext({ sampleRate: 24000, latencyHint: 'interactive' });
+            await playCtx.audioWorklet.addModule(workletURL(playbackWorklet));
+            playNode = new AudioWorkletNode(playCtx, 'playback');
+            playNode.connect(playCtx.destination);
+
+            // Mic @16kHz with echo cancellation (stops the AI hearing itself)
+            micStream = await navigator.mediaDevices.getUserMedia({
+                audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            });
+            captureCtx = new AudioContext({ sampleRate: 16000, latencyHint: 'interactive' });
+            await captureCtx.audioWorklet.addModule(workletURL(captureWorklet));
+            const src = captureCtx.createMediaStreamSource(micStream);
+            captureNode = new AudioWorkletNode(captureCtx, 'capture');
+            src.connect(captureNode);
+
+            // WebSocket to backend
+            const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+            ws = new WebSocket(`${proto}://${location.host}/ws`);
+            // const URL = `ws://localhost:4042/ws?channel=telephoneVoice&integrationId=01M07HQ1B30YC16D30E1W55BVE&number=07127193002&recipientNumber=919225240161&apikey=key`;
+            // ws = new WebSocket(`${URL}`);
+            ws.binaryType = 'arraybuffer';
+
+            ws.onopen = () => {
+                ws.send(JSON.stringify({
+                    type: 'start',
+                    prompt: document.getElementById('prompt').value,
+                    voice: document.getElementById('voice').value,
+                    mediaFormat: { encoding: 'pcm16', sampleRate: 16000, outSampleRate: 24000 },
+                }));
+                // Stream mic frames as raw binary
+                captureNode.port.onmessage = (e) => {
+                    if (ws.readyState === WebSocket.OPEN) ws.send(e.data);
+                };
+            };
+
+            ws.onmessage = (e) => {
+                if (e.data instanceof ArrayBuffer) {
+                    // PCM16 @24kHz -> Float32 -> playback worklet
+                    const i16 = new Int16Array(e.data);
+                    const f32 = new Float32Array(i16.length);
+                    for (let n = 0; n < i16.length; n++) f32[n] = i16[n] / 0x8000;
+                    playNode.port.postMessage(f32, [f32.buffer]);
+                    return;
+                }
+                const msg = JSON.parse(e.data);
+                if (!msg.type) {
+                    msg.type = msg.event;
+                }
+                switch (msg.type) {
+                    case 'ready': setStatus('🟢 live — speak now'); break;
+                    case 'interrupted': playNode.port.postMessage('flush'); break; // barge-in
+                    case 'turnComplete': lastSpeaker = null; break;
+                    case 'userText': appendText('user', msg.text); break;
+                    case 'aiText': appendText('ai', msg.text); break;
+                    case 'error': setStatus('error: ' + msg.message); break;
+                    case 'closed': setStatus('closed' + (msg.reason ? ': ' + msg.reason : '')); break;
+                }
+            };
+
+            ws.onclose = () => { if (running) stop(); };
+            ws.onerror = () => setStatus('websocket error');
+        }
+
+        function stop() {
+            running = false;
+            btn.textContent = 'Start talking'; btn.classList.remove('live');
+            if (statusEl.textContent.startsWith('🟢') || statusEl.textContent.startsWith('connecting')) setStatus('idle');
+            try { ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: 'stop' })); ws?.close(); } catch { }
+            micStream?.getTracks().forEach((t) => t.stop());
+            captureCtx?.close(); playCtx?.close();
+            ws = micStream = captureCtx = playCtx = captureNode = playNode = null;
+            lastSpeaker = null;
+        }
+
+        btn.onclick = () => (running ? stop() : start().catch((err) => { setStatus('error: ' + err.message); stop(); }));
+    </script>
+</body>
+
+</html>
